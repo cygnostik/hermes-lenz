@@ -18,6 +18,12 @@ class Context:
     def __init__(self, mode='normal'): self.mode = mode
     def get_config(self, key, default=None): return self.mode
 
+
+def run_after_approval(ctx, action, args):
+    # These tests isolate provider and budget behavior after confirmed consent.
+    # The registered tools and Hermes decision hooks are tested separately.
+    return plugin._run(ctx, action, args, authorize=lambda action, tag: None)
+
 class Response:
     status = 202
     headers = {'X-Lenz-API-Version':'2026-10-11'}
@@ -40,7 +46,7 @@ class LenzPluginTests(unittest.TestCase):
         if 'idempotency_key' not in args:
             args['idempotency_key'] = plugin._run(Context(mode), action, args)['idempotency_key']
         args['approved_credits'] = amount
-        return plugin._run(Context(mode), action, args)
+        return run_after_approval(Context(mode), action, args)
 
     def usage(self):
         return {'data': {'credits': {'remaining': 650, 'resets_at': '2090-01-01T12:00:00Z'},

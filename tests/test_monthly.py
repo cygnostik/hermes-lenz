@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import patch
 
-from test_lenz import Context, plugin
+from test_lenz import Context, plugin, run_after_approval
 
 
 class Monthly(unittest.TestCase):
@@ -38,7 +38,7 @@ class Monthly(unittest.TestCase):
         return dict(args, approved_credits=result['maximum_credits'], idempotency_key=result['idempotency_key'])
 
     def submit(self, op='assess', args=None, mode='normal'):
-        return plugin._run(Context(mode), op, self.quote(op, args, mode))
+        return run_after_approval(Context(mode), op, self.quote(op, args, mode))
 
     def test_fast_defaults_to_local_preview(self):
         self.assertEqual(self.quote()['approved_credits'], 1)
@@ -49,16 +49,16 @@ class Monthly(unittest.TestCase):
         for change,mode,reason in [({'claims':['Changed']},'normal','Preview changed'), ({},'heavy','Preview changed'),
                                   ({'approved_credits':True},'normal','Approval must match')]:
             with self.assertRaisesRegex(ValueError, reason):
-                plugin._run(Context(mode),'assess',dict(args,**change))
+                run_after_approval(Context(mode),'assess',dict(args,**change))
         self.assertFalse(self.posts)
-        self.assertEqual(plugin._run(Context(),'assess',args)['budget']['reserved'],1)
+        self.assertEqual(run_after_approval(Context(),'assess',args)['budget']['reserved'],1)
         self.assertNotIn(b'Earth has one', (self.directory/'monthly.sqlite3').read_bytes())
 
     def test_expired_preview(self):
         args = self.quote()
         import time
         with patch('time.time',return_value=time.time()+901), self.assertRaisesRegex(ValueError,'expired'):
-            plugin._run(Context(),'assess',args)
+            run_after_approval(Context(),'assess',args)
         self.assertFalse(self.posts)
 
     def test_parallel_last_credit_and_smaller_balance(self):
@@ -78,7 +78,7 @@ class Monthly(unittest.TestCase):
     def test_exactly_500_then_provider_rollover_and_old_id_refusal(self):
         claims = {'claims': [f'Claim {i}' for i in range(20)]}
         old = self.quote('assess',claims,'heavy')
-        result = plugin._run(Context('heavy'),'assess',old)
+        result = run_after_approval(Context('heavy'),'assess',old)
         for _ in range(24):
             result = self.submit('assess',claims,'heavy')
         self.assertEqual(result['budget']['reserved'],500)
@@ -91,7 +91,7 @@ class Monthly(unittest.TestCase):
         with patch('time.time',return_value=datetime(2090,2,10,tzinfo=timezone.utc).timestamp()):
             self.assertEqual(self.submit()['budget']['reserved'],1)
             with self.assertRaisesRegex(ValueError,'already has a reservation'):
-                plugin._run(Context('heavy'),'assess',old)
+                run_after_approval(Context('heavy'),'assess',old)
         self.assertEqual(len(self.posts),26)
 
     def test_unknown_and_stale_usage_do_not_submit(self):

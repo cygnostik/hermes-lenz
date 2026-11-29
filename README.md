@@ -40,7 +40,9 @@ Read the custom-source trust prompt. To pin a revision, add `--ref` followed by 
 | “Does the original study back up this claim?” | 6 at low depth or 11 at standard | An initial assessment and, when needed, one deeper check. |
 | “Review this draft and flag citations that don’t support the claims.” | 32 in Normal mode | Claim checks, deeper checks where warranted, and citation checks. |
 
-Check the text or URL Hermes plans to send to Lenz and the maximum cost, then say in chat whether to go ahead. If you change the request or wait more than 15 minutes, ask for a new preview. The plugin checks that the request and amount match the preview.
+Review the text, claims or URL Hermes plans to send to Lenz and the maximum cost. You can ask for edits before proceeding. When you're ready, ask Hermes to open its approval prompt and choose **Approve once**. The prompt shows the destination, maximum credits and a short excerpt; the preview shows the full request. If you edit the request or wait more than 15 minutes, ask for a new preview.
+
+Even free extraction requires approval. A chat reply, **Approve for session**, or **Always approve** does not send the request. Use the individual approval prompt, and keep Hermes approvals enabled. If Hermes cannot ask for an approval or you leave the prompt unanswered, nothing is sent. Scheduled jobs cannot submit checks.
 
 If a review is still running, ask Hermes to check its status instead of submitting it again. Read the sources and look for claims the review skipped or couldn't check. If Lenz finds no public record, that doesn't prove the claim is false.
 

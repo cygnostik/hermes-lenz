@@ -8,6 +8,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+from .consent import Consent
 from .budget import LIMIT, admit, quote_tag, save_preview
 
 _API = 'https://lenz.io/api/v1'
@@ -162,21 +163,28 @@ def _check_prices(data, units, path):
             raise ValueError(f'Unsupported or missing live price for {unit}. No content sent; check Lenz usage and plugin compatibility.')
 
 
-def _post(mode, path, body, args):
+def _quote(mode, path, body, args):
     rid = _idempotency_key(args)
     units = _units(path, body)
     amount = sum(n * _RATES[k] for k, n in units.items())
+    if 'approved_credits' in args:
+        if type(args['approved_credits']) is not int or args['approved_credits'] != amount or not args.get('idempotency_key'):
+            raise ValueError('Approval must match the preview amount and include its request ID. Nothing sent.')
+    return rid, units, amount, quote_tag(rid, path, body, amount, mode)
+
+
+def _post(action, mode, path, body, args, authorize):
+    rid, units, amount, tag = _quote(mode, path, body, args)
     receipt = {'maximum_credits': amount, 'idempotency_key': rid}
-    tag = quote_tag(rid, path, body, amount, mode)
     if 'approved_credits' not in args:
         if 'idempotency_key' in args:
             raise ValueError('Omit the request ID for a new preview. Nothing sent.')
         save_preview(_state_dir(), tag)
-        return {**receipt, 'sent': False, 'units': units,
-                'next': 'Preview only. Show the selected content, destination (Lenz) and maximum cost. After the user agrees, repeat with this ID, identical input and approved_credits equal to the maximum.'}
-    approval = args['approved_credits']
-    if type(approval) is not int or approval != amount or not args.get('idempotency_key'):
-        raise ValueError('Approval must match the preview amount and include its request ID. Nothing sent.')
+        return {**receipt, 'sent': False, 'units': units, 'destination': _API + path, 'payload': body,
+                'next': 'Preview only. Show the exact content, destination and maximum cost. Offer edits. When ready, repeat this input with this ID and the exact maximum as approved_credits to open the Hermes approval prompt. Only Approve once sends.'}
+    if authorize is None:
+        raise ValueError('Fresh Hermes approval required. Nothing sent.')
+    authorize(action, tag)
     key = _get_secret()
     usage = _request('GET', '/me/usage', key=key)
     if 'error' in usage:
@@ -198,7 +206,7 @@ def _post(mode, path, body, args):
     return {**result, **receipt, 'budget': budget}
 
 
-def _run(ctx, action, args):
+def _run(ctx, action, args, *, authorize=None):
     if not isinstance(args, dict):
         raise ValueError('Tool arguments must be an object.')
     mode, p = _mode(ctx)
@@ -226,24 +234,29 @@ def _run(ctx, action, args):
                               'cancelled': 'Stopped; do not present as verified.',
                               'needs_input': 'Choose a claim in Lenz. No selection or escalation is automatic.'}.get(status, 'No final result. Check this ID later; do not resubmit.')
         return result
+    path, body = _content(action, mode, p, args)
+    result = _post(action, mode, path, body, args, authorize)
+    if action == 'assess' and 'data' in result:
+        rows = result['data'].get('claims', [])
+        checked = sum(isinstance(row, dict) and row.get('status') == 'completed' and bool(row.get('verdict')) for row in rows)
+        result['summary'] = f'{checked} of {len(body["claims"])} claims returned a quick verdict. Searched pages are not verified citations.'
+    return result
+
+
+def _content(action, mode, p, args):
     _critical(mode, args)
     if action == 'extract':
         text = _text(args.get('text'), 'text', 50000)
         focus = args.get('focus', '')
         if not isinstance(focus, str) or len(focus) > 300:
             raise ValueError('focus must be a string of at most 300 characters.')
-        return _post(mode, '/extract', {'text': text, 'focus': focus, 'locate': True}, args)
+        return '/extract', {'text': text, 'focus': focus, 'locate': True}
     if action == 'assess':
         claims = args.get('claims')
         if not isinstance(claims, list) or not 1 <= len(claims) <= p['assess']:
             raise ValueError(f'{mode} permits 1 to {p["assess"]} claims per assessment request; nothing was sent.')
         claims = [_text(c, 'claim', 2000) for c in claims]
-        result = _post(mode, '/assess', {'claims': claims, 'suggest_rewrite': True}, args)
-        if 'data' in result:
-            rows = result['data'].get('claims', [])
-            checked = sum(isinstance(row, dict) and row.get('status') == 'completed' and bool(row.get('verdict')) for row in rows)
-            result['summary'] = f'{checked} of {len(claims)} claims returned a quick verdict. Searched pages are not verified citations.'
-        return result
+        return '/assess', {'claims': claims, 'suggest_rewrite': True}
     if action == 'verify':
         if p['deep'] == 0: raise ValueError('Deep verification is disabled in light mode.')
         claim = _text(args.get('claim'), 'claim', 2000)
@@ -252,17 +265,27 @@ def _run(ctx, action, args):
         body = {'text': claim, 'visibility': 'private', 'webhook_url': '', 'escalate': {
             'max_assessments': 1, 'max_verifications': 1, 'depth': p['depth'], 'max_citations': 0,
             'confidence': ['low', 'medium', 'high'], 'suggest_edits': True}}
-        return _post(mode, '/review', body, args)
+        return '/review', body
     if action == 'review':
         text = _text(args.get('text'), 'text', 50000)
         body = {'text': text, 'visibility': 'private', 'webhook_url': '', 'escalate': {
             'max_assessments': p['assess'], 'max_verifications': p['deep'], 'depth': p['depth'],
             'max_citations': p['citations'], 'suggest_edits': True}}
-        return _post(mode, '/review', body, args)
+        return '/review', body
     raise ValueError('Unknown operation.')
 
 
 def register(ctx):
+    def describe(action, args):
+        mode, policy = _mode(ctx)
+        path, body = _content(action, mode, policy, args)
+        _, _, amount, tag = _quote(mode, path, body, args)
+        return _API + path, body, amount, tag
+
+    consent = Consent(ctx, describe)
+    ctx.register_hook('pre_tool_call', consent.before_tool)
+    ctx.register_hook('post_approval_response', consent.after_approval)
+    ctx.register_hook('post_tool_call', consent.after_tool)
     ctx.register_skill('verification', Path(__file__).parent / 'skills' / 'verification' / 'SKILL.md',
                        description='Preview, then check selected claims or a draft within a 500-credit monthly budget.')
     critical = {'type': 'boolean', 'description': 'Set true only for an explicitly high-stakes check; required by critical-only mode.'}
@@ -280,11 +303,13 @@ def register(ctx):
         name = 'lenz_' + action
         if 'idempotency_key' in properties:
             description = 'Preview first (local). ' + description
-            properties['approved_credits'] = {'type': 'integer', 'minimum': 0, 'description': 'Omit for preview. Only after the user agrees to send this content to Lenz at the displayed maximum, pass that exact integer and the preview ID. Zero also requires consent.'}
+            properties['approved_credits'] = {'type': 'integer', 'minimum': 0, 'description': 'Omit for preview. Pass the preview maximum and ID with identical input to request Hermes approval. This field does not grant consent. Zero also requires a fresh Approve once.'}
         schema = {'name': name, 'description': description, 'parameters': {'type':'object','properties':properties,'required':required,'additionalProperties':False}}
         def handler(params, _action=action, **kwargs):
             try:
-                return json.dumps(_run(ctx, _action, params), ensure_ascii=False)
+                def authorize(action, tag):
+                    consent.consume(action, tag, session_id=kwargs.get('session_id'), task_id=kwargs.get('task_id'))
+                return json.dumps(_run(ctx, _action, params, authorize=authorize), ensure_ascii=False)
             except ValueError as exc:
                 return json.dumps({'error':str(exc), 'verified':False})
             except Exception:
