@@ -2,7 +2,7 @@
 
 Hand Hermes a draft and ask it to flag the numbers, dates, and quotes that need checking. Use Lenz to check a few claims, investigate a disputed one, or review the draft and its citations. You see the most a check can cost before you decide what to send.
 
-![Lenz for Hermes with an installed tool preview showing one credit maximum and nothing sent](docs/media/readme-hero.png)
+![Lenz for Hermes: fact-check your drafts. Illustrated quick-check preview shows one credit maximum and nothing sent.](docs/media/readme-hero.png)
 
 ## Try it without a key
 
