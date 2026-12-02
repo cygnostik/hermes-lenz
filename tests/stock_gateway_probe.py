@@ -90,7 +90,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def probe(root, scratch, mode, yolo=False):
+def probe(root, scratch, mode, yolo=False, send_approval=None, standing=False):
     home, user = scratch / 'state', scratch / 'user'
     home.mkdir(mode=0o700)
     user.mkdir()
@@ -112,7 +112,8 @@ def probe(root, scratch, mode, yolo=False):
         'gateway': {'multiplex_profiles': False},
         'model': {'provider': 'custom', 'default': 'fixture-model', 'base_url': base},
         'auxiliary': {'title_generation': {'enabled': False}},
-        'plugins': {'enabled': ['lenz']},
+        'plugins': {'enabled': ['lenz'], 'entries': {'lenz': {'settings': {
+            'send_approval': send_approval or 'Ask every time'}}}},
         'approvals': {'mode': mode, 'timeout': 4, 'unattended_mode': 'approve'},
         'platform_toolsets': {'cli': ['lenz']}}))
     env = child_env()
@@ -125,14 +126,68 @@ def probe(root, scratch, mode, yolo=False):
     def rows():
         return [json.loads(x) for x in recorder.read_text().splitlines()] if recorder.exists() else []
 
+    async def pick(ws, sid, answer):
+        call = {'jsonrpc': '2.0', 'id': 'lenz-picker', 'method': 'slash.exec',
+                'params': {'session_id': sid, 'command': 'lenz-approval'}}
+        await ws.send(json.dumps(call))
+        asked = False
+        async with asyncio.timeout(20):
+            while True:
+                frame = json.loads(await ws.recv())
+                if frame.get('id') == call['id']:
+                    assert asked, frame
+                    return frame['result']
+                if frame.get('method') == 'clarify':
+                    assert not asked, frame
+                    asked = True
+                    question, = frame['params']['questions']
+                    assert question['choices'] == ['Ask every time', 'Allow future Lenz requests'], frame
+                    assert 'lenz.io' in question['question'] and '500-credit' in question['question'], frame
+                    reply = {'jsonrpc': '2.0', 'id': frame['id'],
+                             'result': {'answers': {'q0': answer} if answer else {},
+                                        'outcome': 'submitted' if answer else 'cancelled'}}
+                    await ws.send(json.dumps(reply))
+
     async def run(desc):
         async with websocket(home, desc) as ws:
             created = await rpc(ws, 'session.create', request_id='lenz-stock', source='gui',
-                                toolsets=['lenz'], cwd=str(home))
+                                cwd=str(home))
             assert 'result' in created, created
             sid = created['result']['session_id']
             bypass = mode == 'off' or yolo
-            choices = ['bypass'] if bypass else ['deny', 'session', 'timeout', 'once', 'paid-once']
+            if standing:
+                status = await rpc(ws, 'slash.exec', session_id=sid, command='lenz-approval status')
+                assert status.get('result', {}).get('output') == 'Ask every time', status
+                cancelled = await pick(ws, sid, None)
+                assert 'No choice' in cancelled['output'] and not rows(), cancelled
+                picked = await pick(ws, sid, 'Allow future Lenz requests')
+                assert 'permission is on' in picked['output'], picked
+                # Another chat in this profile sees the same grant.
+                another = await rpc(ws, 'session.create', request_id='lenz-stock-other', source='gui', cwd=str(home))
+                other_sid = another['result']['session_id']
+                for choice, path, body in [('free-standing', '/extract', BODY), ('paid-once', '/assess', PAID)]:
+                    chat = sid if choice == 'free-standing' else other_sid
+                    before = len(rows())
+                    submitted = await rpc(ws, 'prompt.submit', session_id=chat, input_id=choice, text='Synthetic ' + choice)
+                    assert submitted['result']['status'] == 'queued', submitted
+                    await _settled(ws, chat)
+                    assert rows()[before:] == [{'path': path, 'body': body, 'id': server.results[-2]['idempotency_key']}]
+                    print(f'standing: {choice}: 1 matching content POST without a send prompt', flush=True)
+                revoked = await rpc(ws, 'slash.exec', session_id=sid, command='lenz-approval off')
+                assert 'permission is off' in revoked['result']['output'], revoked
+                submitted = await rpc(ws, 'prompt.submit', session_id=sid, input_id='revoked', text='Synthetic revoked')
+                assert submitted['result']['status'] == 'queued', submitted
+                if not bypass:
+                    prompt = await _pending_approval(ws, sid)
+                    assert len(rows()) == 2, rows()
+                    denied = await rpc(ws, 'approval.respond', session_id=sid, prompt_id=prompt['prompt_id'],
+                                       execution_generation=prompt['execution_generation'], choice='deny')
+                    assert denied['result']['status'] == 'resolved', denied
+                await _settled(ws, sid)
+                assert len(rows()) == 2, rows()
+                print(f'revoked ({mode}): no content POST', flush=True)
+                return
+            choices = ['bypass'] if bypass else ['deny', 'session', 'timeout', 'once', 'paid-once', 'always', 'bulk-always']
             for choice in choices:
                 paid = choice == 'paid-once'
                 path, expected_body, amount = ('/assess', PAID, 1) if paid else ('/extract', BODY, 0)
@@ -146,7 +201,10 @@ def probe(root, scratch, mode, yolo=False):
                     assert (PAID['claims'][0] if paid else 'Synthetic draft.') in reason, prompt
                     assert 'once' in prompt['choices'], prompt
                     assert len(rows()) == count_before, 'submission ran before consent'
-                    if choice != 'timeout':
+                    if choice == 'bulk-always':
+                        response = await rpc(ws, 'slash.exec', session_id=sid, command='approve all always')
+                        assert 'result' in response, response
+                    elif choice != 'timeout':
                         response = await rpc(ws, 'approval.respond', session_id=sid, prompt_id=prompt['prompt_id'],
                                              execution_generation=prompt['execution_generation'],
                                              choice='once' if paid else choice)
@@ -162,7 +220,7 @@ def probe(root, scratch, mode, yolo=False):
                     assert server.results[-1]['budget']['reserved'] == amount
                 else:
                     assert 'error' in server.results[-1], server.results[-1]
-                print(f'{mode}, yolo={yolo}, choice={choice}: {len(received)} content POST(s)', flush=True)
+                print(f'{mode}, yolo={yolo}, setting={send_approval or "Ask every time"}, choice={choice}: {len(received)} content POST(s)', flush=True)
 
     try:
         with daemon(root, home, env, barrier=False) as (_, desc):
@@ -175,6 +233,11 @@ def probe(root, scratch, mode, yolo=False):
 
 if __name__ == '__main__':
     root = Path(sys.argv[1]).resolve()
-    for mode, yolo in [('manual', False), ('off', False), ('manual', True)]:
+    with TemporaryDirectory(prefix='lenz-stock-') as scratch:
+        probe(root, Path(scratch).resolve(), 'manual', standing=True)
+    for mode, yolo, setting in [('manual', False, None),
+                                 ('manual', False, 'Allow future Lenz requests'),
+                                 ('off', False, 'Allow future Lenz requests'),
+                                 ('manual', True, 'Allow future Lenz requests')]:
         with TemporaryDirectory(prefix='lenz-stock-') as scratch:
-            probe(root, Path(scratch).resolve(), mode, yolo)
+            probe(root, Path(scratch).resolve(), mode, yolo, setting)

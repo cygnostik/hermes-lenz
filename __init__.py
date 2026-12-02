@@ -181,17 +181,21 @@ def _post(action, mode, path, body, args, authorize):
             raise ValueError('Omit the request ID for a new preview. Nothing sent.')
         save_preview(_state_dir(), tag)
         return {**receipt, 'sent': False, 'units': units, 'destination': _API + path, 'payload': body,
-                'next': 'Preview only. Show the exact content, destination and maximum cost. Offer edits. When ready, repeat this input with this ID and the exact maximum as approved_credits to open the Hermes approval prompt. Only Approve once sends.'}
+                'next': 'Preview only. Show the exact content, destination and maximum cost. Offer edits. Repeat unchanged input with this ID and maximum as approved_credits when ready. A send requires native approval or active Lenz standing permission.'}
     if authorize is None:
         raise ValueError('Fresh Hermes approval required. Nothing sent.')
-    authorize(action, tag)
+    recheck = authorize(action, tag)
     key = _get_secret()
     usage = _request('GET', '/me/usage', key=key)
     if 'error' in usage:
         return {**usage, 'sent': False}
     data = usage['data']
     _check_prices(data, units, path)
+    if recheck is not None:
+        recheck()
     budget = admit(_state_dir(), data.get('credits') or {}, amount, rid, tag)
+    if recheck is not None:
+        recheck()
     try:
         result = _request('POST', path, body, idempotency_key=rid, key=key)
     except Exception:
@@ -206,13 +210,13 @@ def _post(action, mode, path, body, args, authorize):
     return {**result, **receipt, 'budget': budget}
 
 
-def _run(ctx, action, args, *, authorize=None):
+def _run(ctx, action, args, *, authorize=None, approval_status=None):
     if not isinstance(args, dict):
         raise ValueError('Tool arguments must be an object.')
     mode, p = _mode(ctx)
     policy = _policy(mode, p)
     if action == 'policy':
-        return {'policy': policy, 'monthly_cap': LIMIT, 'first_step': 'Ask for a local preview of a quick check, or call lenz_usage for your live balance and reset. No content sent.'}
+        return {'policy': policy, 'monthly_cap': LIMIT, 'send_approval': approval_status or 'Ask every time', 'first_step': 'Ask for a local preview of a quick check, or call lenz_usage for your live balance and reset. No content sent.'}
     if action == 'usage':
         result = _request('GET', '/me/usage')
         if 'data' in result:
@@ -283,6 +287,10 @@ def register(ctx):
         return _API + path, body, amount, tag
 
     consent = Consent(ctx, describe)
+    if consent.supports_standing():
+        ctx.register_command('lenz-approval', consent.approval_command,
+                             description='Choose when Lenz asks before sending',
+                             args_hint='[off | status]')
     ctx.register_hook('pre_tool_call', consent.before_tool)
     ctx.register_hook('post_approval_response', consent.after_approval)
     ctx.register_hook('post_tool_call', consent.after_tool)
@@ -303,13 +311,14 @@ def register(ctx):
         name = 'lenz_' + action
         if 'idempotency_key' in properties:
             description = 'Preview first (local). ' + description
-            properties['approved_credits'] = {'type': 'integer', 'minimum': 0, 'description': 'Omit for preview. Pass the preview maximum and ID with identical input to request Hermes approval. This field does not grant consent. Zero also requires a fresh Approve once.'}
+            properties['approved_credits'] = {'type': 'integer', 'minimum': 0, 'description': 'Omit for preview. Pass the preview maximum and ID with identical input to request a send. This field does not grant consent, even for a free send.'}
         schema = {'name': name, 'description': description, 'parameters': {'type':'object','properties':properties,'required':required,'additionalProperties':False}}
         def handler(params, _action=action, **kwargs):
             try:
                 def authorize(action, tag):
-                    consent.consume(action, tag, session_id=kwargs.get('session_id'), task_id=kwargs.get('task_id'))
-                return json.dumps(_run(ctx, _action, params, authorize=authorize), ensure_ascii=False)
+                    return consent.consume(action, tag, session_id=kwargs.get('session_id'), task_id=kwargs.get('task_id'))
+                return json.dumps(_run(ctx, _action, params, authorize=authorize,
+                                       approval_status=consent.approval_status() if _action == 'policy' else None), ensure_ascii=False)
             except ValueError as exc:
                 return json.dumps({'error':str(exc), 'verified':False})
             except Exception:

@@ -16,7 +16,7 @@ spec.loader.exec_module(plugin)
 
 class Context:
     def __init__(self, mode='normal'): self.mode = mode
-    def get_config(self, key, default=None): return self.mode
+    def get_config(self, key, default=None): return self.mode if key == 'mode' else default
 
 
 def run_after_approval(ctx, action, args):

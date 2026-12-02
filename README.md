@@ -1,5 +1,6 @@
 # Lenz for Hermes
 
+
 Hand Hermes a draft and ask it to flag the numbers, dates, and quotes that need checking. Use Lenz to check a few claims, investigate a disputed one, or review the draft and its citations. You see the most a check can cost before you decide what to send.
 
 ![Lenz for Hermes: fact-check your drafts. Illustrated quick-check preview shows one credit maximum and nothing sent.](docs/media/readme-hero.png)
@@ -40,9 +41,9 @@ Read the custom-source trust prompt. To pin a revision, add `--ref` followed by 
 | “Does the original study back up this claim?” | 6 at low depth or 11 at standard | An initial assessment and, when needed, one deeper check. |
 | “Review this draft and flag citations that don’t support the claims.” | 32 in Normal mode | Claim checks, deeper checks where warranted, and citation checks. |
 
-Review the text, claims or URL Hermes plans to send to Lenz and the maximum cost. You can ask for edits before proceeding. When you're ready, ask Hermes to open its approval prompt and choose **Approve once**. The prompt shows the destination, maximum credits and a short excerpt; the preview shows the full request. If you edit the request or wait more than 15 minutes, ask for a new preview.
+Lenz asks before sending by default, even for free extraction. The local preview shows the full request and maximum cost. When you're ready, choose **Approve once**. If you edit the request or wait more than 15 minutes, ask for a new preview.
 
-Even free extraction requires approval. A chat reply, **Approve for session**, or **Always approve** does not send the request. Use the individual approval prompt, and keep Hermes approvals enabled. If Hermes cannot ask for an approval or you leave the prompt unanswered, nothing is sent. Scheduled jobs cannot submit checks.
+To skip repeat prompts on Hermes 0.23.5, run `/lenz-approval` and choose **Allow future Lenz requests**. For this run of Hermes, Lenz can send drafts and claims to lenz.io from interactive chats in that profile without confirming each send. The monthly cap still applies. Run `/lenz-approval off` to revoke it, or restart Hermes. Scheduled and delegated jobs cannot use the grant.
 
 If a review is still running, ask Hermes to check its status instead of submitting it again. Read the sources and look for claims the review skipped or couldn't check. If Lenz finds no public record, that doesn't prove the claim is false.
 

@@ -9,9 +9,17 @@ from test_lenz import Context, plugin
 
 
 class RegisteredContext(Context):
+    profile_name = 'default'
+
     def __init__(self):
         super().__init__()
-        self.hooks, self.tools, self.schemas = {}, {}, {}
+        self.hooks, self.tools, self.schemas, self.commands = {}, {}, {}, {}
+
+    def register_command(self, name, handler, **kwargs):
+        self.commands[name] = handler
+
+    def ask_choice(self, question, choices):
+        return None
 
     def register_hook(self, name, fn):
         self.hooks[name] = fn
@@ -22,6 +30,12 @@ class RegisteredContext(Context):
     def register_tool(self, *, name, toolset, schema, handler):
         self.tools[name] = handler
         self.schemas[name] = schema
+
+    def session_source(self): return 'gui'
+    def in_delegated_child(self, *, include_subprocesses=False): return False
+    def fork_origin(self): return ''
+    def turn_origin(self): return None
+    def current_cron_execution(self): return None
 
 
 class Consent(unittest.TestCase):
@@ -152,3 +166,71 @@ class Consent(unittest.TestCase):
         self.assertNotEqual(first['rule_key'], second['rule_key'])
         self.assertEqual(second['action'], 'approve')
         self.assertEqual(len(self.posts), 1)
+
+    def test_public_context_restricts_automation_even_with_spoofed_arguments(self):
+        with patch.object(self.ctx, 'ask_choice', return_value='allow'):
+            self.ctx.commands['lenz-approval']('', platform='local')
+        for method, value in [('session_source', ''), ('session_source', 'oneshot'),
+                              ('session_source', 'tool'), ('session_source', 'kanban'),
+                              ('in_delegated_child', True), ('fork_origin', 'plugin_fork:fixture'),
+                              ('turn_origin', 'process_notification'), ('turn_origin', 'delegation_result')]:
+            with self.subTest(method=method, value=value):
+                args = self.submit_args('lenz_extract', {'text': 'Synthetic automation'})
+                args.update(session_source='gui', in_delegated_child=False, human=True,
+                            send_approval='Allow future Lenz requests')
+                with patch.object(self.ctx, method, return_value=value):
+                    result = self.request('lenz_extract', args)
+                    self.assertEqual(result['action'], 'block')
+                    self.assertIn('interactive', result['message'])
+                    self.assertIn('error', self.call('lenz_extract', args))
+        plugin._request.assert_not_called()
+
+    def test_missing_or_broken_public_context_fails_closed(self):
+        for value in (None, lambda: (_ for _ in ()).throw(RuntimeError('synthetic failure'))):
+            args = self.submit_args('lenz_extract', {'text': 'Synthetic missing context'})
+            with patch.object(self.ctx, 'session_source', value):
+                self.assertEqual(self.request('lenz_extract', args)['action'], 'block')
+                self.assertIn('error', self.call('lenz_extract', args))
+        plugin._request.assert_not_called()
+
+    def test_saved_allow_is_not_an_actor_attestation_or_an_approval(self):
+        with patch.object(self.ctx, 'get_config', side_effect=lambda key, default=None:
+                          'normal' if key == 'mode' else 'Allow future Lenz requests'):
+            args = self.submit_args('lenz_extract', {'text': 'Synthetic saved preference'})
+            prompt = self.request('lenz_extract', args)
+            self.assertEqual(prompt['action'], 'approve')
+            self.assertIn('error', self.call('lenz_extract', args))
+            prompt = self.request('lenz_extract', args)
+            self.answer(prompt)
+            self.assertNotIn('error', self.call('lenz_extract', args))
+        self.assertEqual(len(self.posts), 1)
+
+    def test_revoke_during_preflight_prevents_content_post(self):
+        original_peer = self.peer
+        command = self.ctx.commands['lenz-approval']
+        with patch.object(self.ctx, 'ask_choice', return_value='allow'):
+            command('', platform='local')
+        def peer(method, *args, **kwargs):
+            if method == 'GET':
+                command('off', platform='local')
+            return original_peer(method, *args, **kwargs)
+        args = self.submit_args('lenz_assess', {'claims': ['Synthetic revocation']})
+        self.assertIsNone(self.request('lenz_assess', args))
+        with patch.object(plugin, '_request', side_effect=peer):
+            result = self.call('lenz_assess', args)
+        self.assertIn('permission was revoked', result.get('error', ''))
+        self.assertEqual(self.posts, [])
+        self.assertIn('error', self.call('lenz_assess', args))
+
+    def test_context_is_rechecked_after_preflight(self):
+        original_peer = self.peer
+        delegated = {'value': False}
+        def peer(method, *args, **kwargs):
+            delegated['value'] = True
+            return original_peer(method, *args, **kwargs)
+        args = self.submit_args('lenz_extract', {'text': 'Synthetic context switch'})
+        self.answer(self.request('lenz_extract', args))
+        with patch.object(self.ctx, 'in_delegated_child', side_effect=lambda **kw: delegated['value']), \
+             patch.object(plugin, '_request', side_effect=peer):
+            self.assertIn('interactive', self.call('lenz_extract', args).get('error', ''))
+        self.assertEqual(self.posts, [])
