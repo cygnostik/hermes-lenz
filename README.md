@@ -1,76 +1,51 @@
 # Lenz for Hermes
 
+Give Hermes agents autonomous, token-lean access to [Lenz](https://lenz.io)'s unified verification engine (`fact`, `citation`, `math`, `visual`, and `logic`) — built to break research ties, catch hallucinated dates/numbers/citations, and audit consequential drafts without blocking agent workflows on human popups.
 
-Hand Hermes a draft and ask it to flag the numbers, dates, and quotes that need checking. Use Lenz to check a few claims, investigate a disputed one, or review the draft and its citations. You see the most a check can cost before you decide what to send.
-
-![Lenz for Hermes: fact-check your drafts. Illustrated quick-check preview shows one credit maximum and nothing sent.](docs/media/readme-hero.png)
-
-## Try it without a key
-
-In a fresh Hermes session with Lenz enabled, ask:
-
-> Preview a quick check of “Earth has one natural moon.” Don’t send it.
-
-Expect a **one-credit maximum** and **nothing sent**. The estimate is local. It is not a fact-check result, and it does not use Lenz credits.
+![Lenz for Hermes](docs/media/readme-hero.png)
 
 ## Install and connect
 
-Lenz is a native Hermes Agent plugin, not an MCP server. It requires Hermes **0.23.2 or newer** and has no extra plugin dependencies. It was tested on macOS with an isolated Hermes profile.
-
-Install from the public repository, or see [Releases](https://github.com/cygnostik/hermes-lenz/releases) for an exact commit to pin:
-
 ```sh
-hermes plugins install https://github.com/cygnostik/hermes-lenz --no-enable
+hermes plugins install https://github.com/cygnostik/hermes-lenz
 hermes plugins enable lenz
+hermes tools enable lenz
 ```
 
-Read the custom-source trust prompt. To pin a revision, add `--ref` followed by the full 40-character commit SHA, not a version tag. For a named profile, use `hermes -p NAME` for both commands. Start a new session in that profile after enabling the plugin.
+For a named profile, add `-p NAME`.
 
-1. Create your own key at [Lenz API credentials](https://lenz.io/api-credentials).
-2. In Hermes Desktop, open **Settings → Plugins → Lenz**, enter it in **Lenz API key**, and click **Save settings**. Alternatively, use the installer’s masked prompt in your own interactive terminal. If the terminal warns that input may be echoed, skip the prompt. Never paste the key into chat or enter it as a command argument.
-3. Ask **“Show my Lenz balance and reset.”** This reads your account usage without submitting a claim or spending Lenz credits. If you replace a rejected key, start a fresh session and check again.
+1. Generate a key at [Lenz API credentials](https://lenz.io/api-credentials).
+2. Save `LENZ_API_KEY` in **Hermes Desktop -> Settings -> Plugins -> Lenz** (or in the profile's `.env`). Never paste keys in chat.
+3. Verify connectivity with `lenz_usage` ("Check my Lenz balance and mode").
 
-![Hermes Desktop’s Lenz settings: an empty masked key field and a check-depth selector](docs/media/desktop-settings.png)
+![Hermes Desktop Lenz settings](docs/media/desktop-settings.png)
 
-## What you can check
+## Tools (Unified Lenz API `2026-10-11`)
 
-| Ask Hermes | Maximum | What you get |
-| --- | ---: | --- |
-| “Which statements in this paragraph can I fact-check?” | 0 credits | A list of claims. Daily limits apply. |
-| “Check the dates and dollar amounts in this draft.” | 1 per claim | A first verdict and confidence rating. A page found in search isn't a verified citation. |
-| “Does the original study back up this claim?” | 6 at low depth or 11 at standard | An initial assessment and, when needed, one deeper check. |
-| “Review this draft and flag citations that don’t support the claims.” | 32 in Normal mode | Claim checks, deeper checks where warranted, and citation checks. |
+| Tool | Endpoint | Cost (Lenz checks) | Best use |
+| --- | --- | --- | --- |
+| `lenz_check` | `POST /check` | 1 per item (0 if cached/error; deep research escalates free) | Default choice: verify 1-20 specific facts, citations (`url`/`doi`/`cite`), math, or logic in one call |
+| `lenz_extract` | `POST /extract` | 1 when >=1 statement found (0 if empty/cached) | Pull check-worthy statements (with optional `focus`) from long text or a public URL |
+| `lenz_review` | `POST /review` | Up to `max_checks` (clean math/visual/logic cost 0) | Pre-delivery audit of a full draft or public URL across all 5 verifiers |
+| `lenz_status` | `GET` / `POST .../cancel` | 0 | Wait in-call on an async `check`/`review`, or `cancel=true` to stop and refund unserved checks |
+| `lenz_usage` | `GET /me/usage` | 0 | Live check balance, reset timestamp, unit weights, and active profile posture |
 
-Lenz asks before sending by default, even for free extraction. The local preview shows the full request and maximum cost. When you're ready, choose **Approve once**. If you edit the request or wait more than 15 minutes, ask for a new preview.
+## Verification posture (`mode`)
 
-To skip repeat prompts on Hermes 0.23.5, run `/lenz-approval` and choose **Allow future Lenz requests**. For this run of Hermes, Lenz can send drafts and claims to lenz.io from interactive chats in that profile without confirming each send. The monthly cap still applies. Run `/lenz-approval off` to revoke it, or restart Hermes. Scheduled and delegated jobs cannot use the grant.
+Instead of local lockfiles or approval gates that stall autonomous coding and research bots, `mode` guides agent judgment and sets sensible per-call ceilings against runaway fanout:
 
-If a review is still running, ask Hermes to check its status instead of submitting it again. Read the sources and look for claims the review skipped or couldn't check. If Lenz finds no public record, that doesn't prove the claim is false.
+| Mode | Max items (`lenz_check`) | Default `max_checks` (`lenz_review`) | Intended posture |
+| --- | ---: | ---: | --- |
+| `light` | 3 | 5 | Research tie-breakers and explicitly requested spot-checks |
+| `critical-only` | 5 | 10 | High-consequence claims and tie-breakers only |
+| `moderate` | 8 | 12 | Key figures, dates, versions, and citations where error misleads |
+| `normal` (default) | 15 | 25 | Specific checks during work + full review on external drafts |
+| `heavy` | 20 | 50 | Deep audits and high-stakes deliverables |
 
-### Draft limits
+## Built for agent token efficiency
 
-Choose **Check depth and draft limits** in Lenz’s plugin settings. The maximum is a reservation, not necessarily what Lenz bills. Critical-only is for explicitly high-stakes requests.
-
-| Mode | Quick checks | Deep checks | Citations | Max credits |
-| --- | ---: | --- | ---: | ---: |
-| Light | 2 | None | 0 | 2 |
-| Moderate | 5 | 1 low | 0 | 10 |
-| Normal (default) | 10 | 2 standard | 2 | 32 |
-| Heavy | 20 | 5 standard | 4 | 74 |
-| Critical-only | 3 | 1 standard | 0 | 13 |
-
-## The 500-credit monthly cap
-
-Lenz for Hermes caps **reservations in this profile** at 500 credits per Lenz reset period. It does not grant credits or change your plan. Before sending content, the plugin checks the connected account’s balance, reset date, and prices. A lower balance can tighten the cap for the rest of that period. The cap does not cover spending on the Lenz website, through MCP, or in other profiles.
-
-With 500 credits available, you could budget for **300 quick claim checks, five Normal draft reviews, and four Moderate draft reviews** at their maximum costs. With 100 credits, set aside 32 for one Normal review and up to 68 for quick checks. Ask Hermes for your Lenz balance or see [Lenz plans](https://lenz.io/plans). Hermes model usage is separate.
-
-The full quoted maximum remains reserved on an ambiguous submission, even if no bill has arrived. Check Lenz activity before starting another request. The ledger survives restarts and reinstallations in the same profile. It opens a new period only after the old reset passes and Lenz reports a later reset.
-
-## Data, updates, and removal
-
-- A local preview does not contact Lenz. If you proceed, the plugin sends the selected material to `https://lenz.io/api/v1`. A public URL asks Lenz to fetch it. Balance and status checks make read requests. See [Lenz privacy](https://lenz.io/privacy).
-- The local ledger holds amounts, reset times, request IDs, and expiring preview tags, not claim text, results, or credentials. Hermes can retain conversations and tool results. Reviews request private deep checks and no webhook delivery; private does not mean zero retention. The plugin does not run checks in the background or retry submissions automatically.
-- To update, review the new revision and use Hermes’s plugin manager. Calls from older versions that omit the approved maximum now preview only. To disable, run `hermes plugins disable lenz`. To uninstall, run `hermes plugins remove lenz` in the same profile. The ledger is outside the installed plugin, under `lenz-budget/`, so removing the plugin does not reset it. Manage or revoke your key separately.
+- **Single-call execution:** No mandatory preview-then-resubmit round-trip; `lenz_check`, `lenz_review`, and `lenz_status` poll inside Python (honoring `poll_after_seconds` up to `wait_seconds`) instead of burning multi-turn LLM polling loops.
+- **Compact findings by default:** `detail="compact"` strips null boilerplate and raw trace bloat while preserving verdicts, confidence, `is_issue`, rationale, rewrites, warranty coverage, and top source URLs (`detail="full"` returns raw JSON when needed).
+- **Safe retries:** Every write carries an `Idempotency-Key` (echoed on timeout with `retryable=true`), blocks HTTP redirects so credentials never forward off `lenz.io`, and defaults to `visibility="private"` with webhooks disabled.
 
 [License](LICENSE) · [Report an issue](https://github.com/cygnostik/hermes-lenz/issues)

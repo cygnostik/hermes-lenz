@@ -1,34 +1,32 @@
 name: lenz
-version: "1.1.5"
+version: "2.0.0"
 manifest_version: 2
 api_version: 1
 requires_hermes: ">=0.23.2"
 license: MIT
-description: "Preview a fact check, screen claims or review a draft with Lenz. Track the shared balance and reserve at most 500 credits per profile per Lenz month."
+description: "Verify facts, citations, math, logic, and drafts with Lenz's unified API — autonomous-ready, token-lean, and guided by usage posture."
 author: "cygnostik"
 requires_env:
   - name: LENZ_API_KEY
     secret: true
-    description: Your own Lenz key for this Hermes profile
+    description: Your Lenz API key for this Hermes profile
     url: https://lenz.io/api-credentials
 provides_tools:
-  - lenz_policy
-  - lenz_extract
-  - lenz_assess
-  - lenz_verify
+  - lenz_check
   - lenz_review
+  - lenz_extract
   - lenz_status
   - lenz_usage
-provides_hooks: [pre_tool_call, post_approval_response, post_tool_call]
+provides_hooks: []
 config_schema:
   api_key:
     type: secret
     env: LENZ_API_KEY
     label: Lenz API key
-    description: Create a key at lenz.io/api-credentials. A local preview needs no key.
+    description: Create a key at lenz.io/api-credentials.
   mode:
     type: str
     default: normal
-    label: Check depth and draft limits
+    label: Verification posture
     choices: [light, moderate, normal, heavy, critical-only]
-    description: "Maximum per draft: light 2 (quick only), moderate 10, normal 32, heavy 74, critical-only 13. All share the same monthly budget."
+    description: "Influences when and how broadly agents verify: light (1-3 tie-breakers, review<=5), moderate (key claims, <=8 / review<=12), normal (<=15 / review<=25), heavy (thorough deliverables, <=20 / review<=50), critical-only (high-stakes only, <=5 / review<=10)."
