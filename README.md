@@ -1,8 +1,8 @@
 # Lenz for Hermes
 
-Give Hermes agents autonomous, token-lean access to [Lenz](https://lenz.io)'s unified verification engine (`fact`, `citation`, `math`, `visual`, and `logic`) — built to break research ties, catch hallucinated dates/numbers/citations, and audit consequential drafts without blocking agent workflows on human popups.
+Check a claim against its source, extract the statements worth verifying, or review a whole draft with [Lenz](https://lenz.io). Hermes returns the findings and links to the evidence.
 
-![Lenz for Hermes](docs/media/readme-hero.png)
+![Lenz for Hermes](docs/media/catalog-banner.webp)
 
 ## Install and connect
 
@@ -14,38 +14,40 @@ hermes tools enable lenz
 
 For a named profile, add `-p NAME`.
 
-1. Generate a key at [Lenz API credentials](https://lenz.io/api-credentials).
-2. Save `LENZ_API_KEY` in **Hermes Desktop -> Settings -> Plugins -> Lenz** (or in the profile's `.env`). Never paste keys in chat.
-3. Verify connectivity with `lenz_usage` ("Check my Lenz balance and mode").
+1. Create a key in [Lenz API credentials](https://lenz.io/api-credentials).
+2. Save `LENZ_API_KEY` in **Hermes Desktop → Settings → Plugins → Lenz** or the profile's `.env`. Never paste a key in chat.
+3. Start a new session and ask Hermes to check a public claim.
 
 ![Hermes Desktop Lenz settings](docs/media/desktop-settings.png)
 
-## Tools (Unified Lenz API `2026-10-11`)
+## What leaves your profile
 
-| Tool | Endpoint | Cost (Lenz checks) | Best use |
-| --- | --- | --- | --- |
-| `lenz_check` | `POST /check` | 1 per item (0 if cached/error; deep research escalates free) | Default choice: verify 1-20 specific facts, citations (`url`/`doi`/`cite`), math, or logic in one call |
-| `lenz_extract` | `POST /extract` | 1 when >=1 statement found (0 if empty/cached) | Pull check-worthy statements (with optional `focus`) from long text or a public URL |
-| `lenz_review` | `POST /review` | Up to `max_checks` (clean math/visual/logic cost 0) | Pre-delivery audit of a full draft or public URL across all 5 verifiers |
-| `lenz_status` | `GET` / `POST .../cancel` | 0 | Wait in-call on an async `check`/`review`, or `cancel=true` to stop and refund unserved checks |
-| `lenz_usage` | `GET /me/usage` | 0 | Live check balance, reset timestamp, unit weights, and active profile posture |
+When enabled, the plugin lets an agent send selected text, URLs and drafts to `https://lenz.io/api/v1` using the profile's key. Scheduled and delegated runs can do this without a separate confirmation. Keep confidential material out of requests unless you have permission to share it with Lenz.
 
-## Verification posture (`mode`)
+The plugin requests private visibility and disables webhooks on checks and reviews. Extraction sends the input and extraction options. The [extraction endpoint](https://lenz.io/api/v1/docs/) has no visibility or webhook fields.
 
-Instead of local lockfiles or approval gates that stall autonomous coding and research bots, `mode` guides agent judgment and sets sensible per-call ceilings against runaway fanout:
+## Tools
 
-| Mode | Max items (`lenz_check`) | Default `max_checks` (`lenz_review`) | Intended posture |
-| --- | ---: | ---: | --- |
-| `light` | 3 | 5 | Research tie-breakers and explicitly requested spot-checks |
-| `critical-only` | 5 | 10 | High-consequence claims and tie-breakers only |
-| `moderate` | 8 | 12 | Key figures, dates, versions, and citations where error misleads |
-| `normal` (default) | 15 | 25 | Specific checks during work + full review on external drafts |
-| `heavy` | 20 | 50 | Deep audits and high-stakes deliverables |
+| Tool | What it does |
+| --- | --- |
+| `lenz_check` | Check specific statements or match citations to a URL, DOI or reference. |
+| `lenz_extract` | Pull verifiable statements from text or a public URL. Narrow the selection with `focus`. |
+| `lenz_review` | Examine a draft or public URL for factual, citation, math, visual, logic and reference issues. |
+| `lenz_status` | Wait for a job to finish or explicitly cancel it with `cancel=true`. |
+| `lenz_usage` | Read the connected account details and the active profile's verification settings. |
 
-## Built for agent token efficiency
+## Choose a verification mode
 
-- **Single-call execution:** No mandatory preview-then-resubmit round-trip; `lenz_check`, `lenz_review`, and `lenz_status` poll inside Python (honoring `poll_after_seconds` up to `wait_seconds`) instead of burning multi-turn LLM polling loops.
-- **Compact findings by default:** `detail="compact"` strips null boilerplate and raw trace bloat while preserving verdicts, confidence, `is_issue`, rationale, rewrites, warranty coverage, and top source URLs (`detail="full"` returns raw JSON when needed).
-- **Safe retries:** Every write carries an `Idempotency-Key` (echoed on timeout with `retryable=true`), blocks HTTP redirects so credentials never forward off `lenz.io`, and defaults to `visibility="private"` with webhooks disabled.
+The profile's `mode` guides which claims to prioritize. Choose `light` for spot checks, `critical-only` for consequential claims, `moderate` for disputed details and `heavy` for a thorough audit. The default, `normal`, balances targeted checks with whole-draft reviews. Set `max_checks` to narrow an individual review.
+
+## Read a result
+
+Use `result` for the current verdict. A `needs_review` result calls for human judgment even if the legacy `outcome` says `clean`. Read `warnings` for gaps in coverage. Compact results include findings and the top sources. Set `detail="full"` to see the full response.
+
+Checks, reviews and status requests wait for completion up to `wait_seconds`. Follow `next` to resume a running job or retry a temporary failure. A permanent failure keeps the job ID and ends polling. If submission times out before a job ID arrives, retry the same input with the returned `idempotency_key`. The plugin blocks redirects and uses the [Lenz API](https://lenz.io/developers) version `2026-10-11`.
+
+## Changes in 2.0.1
+
+Status replies retain the job ID and continuation action in both response formats. The plugin now preserves review warnings and rejects ambiguous cancellation flags.
 
 [License](LICENSE) · [Report an issue](https://github.com/cygnostik/hermes-lenz/issues)

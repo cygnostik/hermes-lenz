@@ -204,6 +204,27 @@ class LenzUnifiedPluginTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plugin._run(Context('normal'), 'status', {'kind': 'review', 'id': '../bad'})
 
+    def test_incomplete_extractions_cannot_look_like_success(self):
+        for data in ({}, {'status': 'ready'}, {'statements': []}, {'claims': 'text'},
+                     {'statements': [{}]}, {'statements': [None]}, {'status': 'unexpected'},
+                     {'status': 'no_match', 'statements': ['claim']}):
+            for detail in ('compact', 'full'):
+                with self.subTest(data=data, detail=detail), patch.object(plugin, '_request', return_value={'data': data}):
+                    out = plugin._run(Context(), 'extract', {'text': 'Example', 'detail': detail})
+                    self.assertFalse(out['verified'])
+                    self.assertIn('idempotency_key', out)
+                    self.assertNotIn('status', out)
+
+    def test_explicit_empty_extractions_and_legacy_claims_are_preserved(self):
+        for status in ('no_checkable_claim', 'no_match'):
+            out = plugin._extraction_result({'status': status, 'statements': []}, 'key', False, 'compact')
+            self.assertEqual((out['status'], out['count']), (status, 0))
+        legacy = {'claims': [{'claim': 'Older claim.'}]}
+        self.assertEqual(plugin._extraction_result(legacy, 'key', False, 'compact')['statements'], ['Older claim.'])
+        located = {'statement': 'A fact.', 'positions': [[0, 7]]}
+        out = plugin._extraction_result({'statements': [located]}, 'key', True, 'compact')
+        self.assertEqual(out['statements'], [located])
+
     def test_redirect_blocked_and_errors_never_leak_secret_or_body(self):
         handler = plugin._NoRedirect()
         self.assertIsNone(handler.redirect_request(None, None, 302, 'Found', {}, 'https://evil.invalid'))
@@ -224,6 +245,216 @@ class LenzUnifiedPluginTests(unittest.TestCase):
             self.assertEqual(sent.get_header('X-lenz-api-version'), '2026-10-11')
             self.assertEqual(sent.get_header('Idempotency-key'), '0bdbb253-6a15-4b72-b5e5-b3a7346c3ea4')
             self.assertEqual(res['data']['check_id'], 'c2')
+
+    def test_conflict_before_job_id_reuses_key_without_suggesting_a_status_poll(self):
+        key = '0bdbb253-6a15-4b72-b5e5-b3a7346c3ea4'
+        for action, args in (('check', {'statements': ['Claim']}), ('review', {'text': 'Draft'}), ('extract', {'text': 'Draft'})):
+            conflict = HTTPError('https://lenz.io/api/v1/' + action, 409, 'Conflict', {}, io.BytesIO())
+            with self.subTest(action=action), patch.object(plugin, '_open_request', side_effect=conflict) as opn:
+                out = plugin._run(Context(), action, {**args, 'idempotency_key': key})
+                opn.assert_called_once()
+                self.assertTrue(out['retryable'])
+                self.assertEqual(out['idempotency_key'], key)
+                self.assertIn('same input', out['error'])
+                self.assertNotIn('poll', out['error'])
+                self.assertNotIn('next', out)
+
+    def test_false_string_never_cancels_or_changes_other_boolean_options(self):
+        with patch.object(plugin, '_request', return_value={'error': 'unexpected request'}) as req:
+            for action, args in (
+                ('status', {'kind': 'check', 'id': 'c1', 'cancel': 'false'}),
+                ('review', {'text': 'A draft', 'suggest_edits': 1}),
+                ('check', {'statements': ['A claim'], 'suggest_rewrite': 'false'}),
+                ('extract', {'text': 'A draft', 'locate': 'no'}),
+            ):
+                with self.subTest(action=action), self.assertRaisesRegex(ValueError, 'boolean'):
+                    plugin._run(Context(), action, args)
+            req.assert_not_called()
+
+    def test_compact_result_preserves_needs_review_warnings_and_triage(self):
+        warning = {'code': 'input_truncated', 'message': 'Partial coverage'}
+        data = {'status': 'completed', 'result': 'needs_review', 'outcome': 'clean',
+                'warnings': [warning], 'findings': [
+                    {'triage': 'review', 'is_issue': False, 'item_id': 'i1'}]}
+        out = plugin._format_response({'data': data}, 'compact')
+        self.assertEqual(out['result'], 'needs_review')
+        self.assertEqual(out['warnings'], [warning])
+        self.assertEqual(out['findings'][0]['triage'], 'review')
+        self.assertEqual(out['findings'][0]['item_id'], 'i1')
+
+    def test_poll_error_keeps_job_and_original_retry_key(self):
+        key = '0bdbb253-6a15-4b72-b5e5-b3a7346c3ea4'
+        queued = {'http_status': 202, 'data': {'review_id': 'r_123', 'status': 'queued'}}
+        failed = {'error': 'Temporary failure', 'retryable': True, 'verified': False}
+        with patch.object(plugin, '_request', side_effect=[queued, failed]), patch.object(plugin, '_sleep_poll'):
+            out = plugin._run(Context(), 'review', {'text': 'Draft', 'idempotency_key': key})
+        self.assertEqual(out['idempotency_key'], key)
+        self.assertEqual(out['next'], {'tool': 'lenz_status', 'kind': 'review', 'id': 'r_123'})
+        self.assertFalse(out['verified'])
+
+    def test_poll_deadline_does_not_start_another_get_after_sleep(self):
+        initial = {'data': {'check_id': 'c', 'status': 'queued', 'poll_after_seconds': 4}}
+        with patch.object(plugin, '_request') as req, patch.object(plugin, '_sleep_poll'), \
+                patch.object(plugin.time, 'monotonic', side_effect=[0, 0, 0, 1, 1]):
+            result = plugin._poll_until_done('/checks/c', initial, plugin._TERMINAL_CHECK, 1)
+        req.assert_not_called()
+        self.assertEqual(result, initial)
+
+    def test_malformed_async_submission_does_not_lose_retry_key_or_poll(self):
+        for job in (None, ['job'], '../bad', 'c?q'):
+            initial = {'http_status': 202, 'data': {'status': 'queued', 'check_id': job}}
+            with self.subTest(job=job), patch.object(plugin, '_request', return_value=initial) as req:
+                out = plugin._run(Context(), 'check', {'statements': ['Verify this.'], 'wait_seconds': 0})
+                req.assert_called_once()
+                self.assertFalse(out['verified'])
+                self.assertIn('idempotency_key', out)
+                self.assertNotIn('next', out)
+
+    def test_review_index_and_verifier_require_valid_check_context(self):
+        with patch.object(plugin, '_request', return_value={'error': 'unexpected request'}) as req:
+            for args in ({'items': [{'review_index': 0}]}, {'statements': ['claim'], 'verifier': 'visual'}):
+                with self.assertRaises(ValueError):
+                    plugin._run(Context(), 'check', args)
+            req.assert_not_called()
+
+    def test_needs_input_verification_does_not_poll_forever(self):
+        response = {'data': {'task_id': 't', 'status': 'needs_input', 'reason': 'Ambiguous claim'}}
+        with patch.object(plugin, '_request', return_value=response) as req:
+            out = plugin._run(Context(), 'status', {'id': 't', 'kind': 'verification'})
+        req.assert_called_once()
+        self.assertEqual(out['reason'], 'Ambiguous claim')
+        self.assertNotIn('next', out)
+
+    def test_status_failure_keeps_the_validated_job_and_safe_continuation(self):
+        failure = {'error': 'Temporary error', 'verified': False, 'retryable': True}
+        queued = {'data': {'check_id': 'c1', 'status': 'queued'}}
+        for responses in ([failure], [queued, failure]):
+            with self.subTest(requests=len(responses)), patch.object(plugin, '_request', side_effect=responses), patch.object(plugin, '_sleep_poll'):
+                out = plugin._run(Context(), 'status', {'kind': 'check', 'id': 'c1'})
+                self.assertEqual(out['check_id'], 'c1')
+                self.assertEqual(out['next'], {'tool': 'lenz_status', 'kind': 'check', 'id': 'c1'})
+                self.assertFalse(out['verified'])
+
+    def test_incomplete_completion_preserves_job_but_never_supplies_a_verdict(self):
+        for kind in ('check', 'review'):
+            field = f'{kind}_id'
+            for detail in ('compact', 'full'):
+                for extra in ({}, {'result': None, 'outcome': None}, {'result': [], 'outcome': 'clean'},
+                              {'result': 'unknown'}, {'outcome': {}}):
+                    data = {field: 'job', 'status': 'completed', **extra}
+                    with self.subTest(kind=kind, detail=detail, fields=extra), patch.object(plugin, '_request', return_value={'data': data}):
+                        out = plugin._run(Context(), 'status', {'kind': kind, 'id': 'job', 'detail': detail})
+                        self.assertEqual(out[field], 'job')
+                        self.assertFalse(out['verified'])
+                        self.assertIn('error', out)
+                        self.assertNotIn('next', out)
+                        self.assertNotIn('outcome', out)
+                out = plugin._submission_result({'data': {field: 'job', 'status': 'completed'}}, kind, 'key', 0, detail)
+                self.assertEqual(out['idempotency_key'], 'key')
+                self.assertFalse(out['verified'])
+
+    def test_unrecognized_job_state_does_not_start_polling(self):
+        for status in (None, 'unknown'):
+            with self.subTest(status=status), patch.object(plugin, '_request', return_value={'data': {'status': status}}) as req:
+                out = plugin._run(Context(), 'status', {'kind': 'check', 'id': 'job'})
+                req.assert_called_once()
+                self.assertFalse(out['verified'])
+                self.assertNotIn('next', out)
+
+    def test_permanent_status_failures_keep_job_without_prompting_another_request(self):
+        for status in (403, 404, 422, 502):
+            for detail in ('compact', 'full'):
+                error = HTTPError('https://lenz.io/api/v1/checks/c1', status, 'Unavailable', {}, io.BytesIO())
+                with self.subTest(status=status, detail=detail), patch.object(plugin, '_open_request', side_effect=error) as opn:
+                    out = plugin._run(Context(), 'status', {'kind': 'check', 'id': 'c1', 'detail': detail})
+                    opn.assert_called_once()
+                    self.assertEqual(out['check_id'], 'c1')
+                    self.assertEqual(out['http_status'], status)
+                    self.assertFalse(out['verified'])
+                    self.assertFalse(out['retryable'])
+                    self.assertNotIn('next', out)
+
+    def test_full_running_job_preserves_data_and_resume_action(self):
+        for kind, field in (('check', 'check_id'), ('review', 'review_id'), ('verification', 'task_id')):
+            response = {'data': {field: 'job_2', 'status': 'running', 'progress': 7}}
+            with self.subTest(kind=kind), patch.object(plugin, '_request', return_value=response):
+                out = plugin._run(Context(), 'status', {'kind': kind, 'id': 'job_2', 'wait_seconds': 0, 'detail': 'full'})
+                self.assertEqual(out['progress'], 7)
+                self.assertEqual(out['next'], {'tool': 'lenz_status', 'kind': kind, 'id': 'job_2'})
+
+    def test_status_rejects_unrelated_job_and_keeps_original_id(self):
+        data = {'status': 'completed', 'review_id': 'other', 'outcome': 'clean'}
+        with patch.object(plugin, '_request', return_value={'data': data}):
+            out = plugin._run(Context(), 'status', {'kind': 'review', 'id': 'mine'})
+            self.assertFalse(out['verified'])
+            self.assertEqual(out['review_id'], 'mine')
+            self.assertNotIn('outcome', out)
+
+    def test_full_submission_includes_original_key_and_status_action(self):
+        initial = {'data': {'check_id': 'c', 'status': 'queued'}, 'http_status': 202}
+        with patch.object(plugin, '_request', return_value=initial) as req:
+            out = plugin._run(Context(), 'check', {'statements': ['Example'], 'wait_seconds': 0, 'detail': 'full'})
+            self.assertEqual(out['next']['id'], 'c')
+            self.assertEqual(out['idempotency_key'], req.call_args.kwargs['idempotency_key'])
+
+    def test_extract_only_sends_supported_fields_and_keeps_retry_key(self):
+        failure = {'error': 'Temporary error', 'verified': False, 'retryable': True}
+        with patch.object(plugin, '_request', return_value=failure) as req:
+            out = plugin._run(Context(), 'extract', {'text': 'Example', 'focus': 'dates', 'language': 'en'})
+            self.assertEqual(req.call_args.args[2], {'text': 'Example', 'focus': 'dates', 'language': 'en', 'locate': False})
+            self.assertEqual(out['idempotency_key'], req.call_args.kwargs['idempotency_key'])
+
+    def test_account_tool_preserves_existing_fields_and_reads_current_mode(self):
+        ctx = Context('light')
+        plugin.register(ctx)
+        data = {'plan_label': 'test-plan', 'costs': {'verify': 2}, 'credits': {'remaining': 9}, 'extract': {'calls_today': 0}}
+        with patch.object(plugin, '_request', return_value={'data': data}) as req:
+            for mode in ('light', 'heavy'):
+                ctx.mode = mode
+                out = json.loads(ctx.tools['lenz_usage']({}))
+                self.assertEqual(out['mode'], mode)
+                self.assertEqual(out['plan'], data['plan_label'])
+                for key in ('costs', 'credits', 'extract'):
+                    self.assertEqual(out[key], data[key])
+            self.assertEqual(req.call_count, 2)
+
+    def test_missing_or_invalid_profile_key_prevents_network_calls(self):
+        ctx = Context()
+        plugin.register(ctx)
+        with patch.object(plugin, '_open_request') as opn:
+            for key in ('', 'invalid key', 'nonasciï'):
+                with patch.object(plugin, '_get_secret', return_value=key):
+                    out = json.loads(ctx.tools['lenz_usage']({}))
+                    self.assertFalse(out['verified'])
+            opn.assert_not_called()
+
+    def test_unknown_response_contract_retains_job_and_never_accepts_verdict(self):
+        for reply in (FakeResponse({'status': []}), FakeResponse({'outcome': 'clean'}, headers={'X-Lenz-API-Version': 'other'})):
+            with self.subTest(reply=reply), patch.object(plugin, '_open_request', return_value=reply):
+                out = plugin._run(Context(), 'status', {'kind': 'check', 'id': 'abc'})
+                self.assertFalse(out['verified'])
+                self.assertNotIn('outcome', out)
+                self.assertEqual(out['check_id'], 'abc')
+                self.assertNotIn('next', out)
+
+
+class ProfileIntegrationTests(unittest.TestCase):
+    def test_tool_looks_up_each_profiles_own_key(self):
+        try:
+            from agent.secret_scope import reset_secret_scope, set_secret_scope
+        except ImportError:
+            self.skipTest('Hermes Agent is required for profile integration')
+        ctx = Context()
+        plugin.register(ctx)
+        with patch.object(plugin, '_open_request', return_value=FakeResponse({})) as opn:
+            for key in ('profile-one-test', 'profile-two-test'):
+                token = set_secret_scope({'LENZ_API_KEY': key})
+                try:
+                    reply = ctx.tools['lenz_usage']({})
+                    self.assertEqual(opn.call_args.args[0].get_header('Authorization'), 'Bearer ' + key)
+                    self.assertNotIn(key, reply)
+                finally:
+                    reset_secret_scope(token)
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-"""Lenz unified verification plugin for Hermes Agent — autonomous, proportionate, and token-lean."""
+"""Check claims and review drafts with Lenz from Hermes Agent."""
 from __future__ import annotations
 
 import json
@@ -47,7 +47,9 @@ _MODES = {
 _TERMINAL_CHECK = {'completed', 'failed', 'cancelled'}
 _TERMINAL_REVIEW = {'completed', 'failed', 'cancelled'}
 _TERMINAL_VERIFY = {'completed', 'failed', 'cancelled', 'needs_input'}
-_VERIFIERS = {'fact', 'citation', 'math', 'logic', 'visual'}
+_ACTIVE = ('queued', 'running', 'processing')
+_RUN_RESULTS = ('clean', 'issues_found', 'needs_review', 'incomplete', 'unchecked')
+_VERIFIERS = {'fact', 'citation', 'math', 'logic'}
 _ITEM_STR_FIELDS = ('url', 'doi', 'cite', 'citation', 'cited_title', 'cited_year', 'cited_journal', 'source_text', 'published_date')
 
 
@@ -88,6 +90,17 @@ def _wait_budget(args: dict, default: int, ceiling: int) -> int:
     return raw
 
 
+def _boolean(args: dict, name: str, default: bool = False) -> bool:
+    value = args.get(name, default)
+    if not isinstance(value, bool):
+        raise ValueError(f'{name} must be a boolean.')
+    return value
+
+
+def _valid_job_id(value) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r'[A-Za-z0-9_-]{1,120}', value))
+
+
 def _get_secret() -> str:
     from agent.secret_scope import get_secret
     return (get_secret('LENZ_API_KEY') or '').strip()
@@ -126,11 +139,12 @@ def _request(method: str, path: str, body: dict | None = None, idempotency_key: 
         with _open_request(req, timeout=timeout) as response:
             raw = response.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
-                raise ValueError('Lenz response exceeded 4 MiB; no verdict accepted.')
+                return {'error': 'Lenz response exceeded 4 MiB. No verdict accepted.', 'verified': False}
             data = json.loads(raw)
             ver = response.headers.get('X-Lenz-API-Version')
-            if not isinstance(data, dict) or (ver and ver != _VERSION):
-                raise ValueError('Unexpected Lenz response contract; no verdict accepted.')
+            if (not isinstance(data, dict) or (ver and ver != _VERSION)
+                    or ('status' in data and not isinstance(data['status'], str))):
+                return {'error': 'Unexpected Lenz response contract. No verdict accepted.', 'verified': False}
             return {'http_status': response.status, 'data': data}
     except urllib.error.HTTPError as exc:
         retry_after = None
@@ -144,10 +158,11 @@ def _request(method: str, path: str, body: dict | None = None, idempotency_key: 
             pass
         messages = {
             401: 'Lenz API key rejected. ' + _SETUP,
-            402: 'Out of Lenz checks on this account. Check lenz_usage or choose a smaller check.',
+            402: 'Lenz declined this request. Check your account at lenz.io.',
             403: 'Lenz denied access for this key or resource.',
             404: 'Requested Lenz job or resource was not found.',
-            409: 'Request with this Idempotency-Key is already in flight or job state conflicts; poll status.',
+            409: ('Request may still be running. Wait, then retry the same input with the returned idempotency_key.'
+                  if idempotency_key else 'Job state changed. Check the current status before trying again.'),
             422: 'Lenz rejected the request input as uncheckable or malformed.',
             429: 'Lenz rate or concurrency limit reached; wait before retrying.',
             502: 'Lenz step failed deterministically on this input; do not retry unchanged.',
@@ -166,7 +181,8 @@ def _request(method: str, path: str, body: dict | None = None, idempotency_key: 
         return out
     except (urllib.error.URLError, TimeoutError, OSError):
         out = {
-            'error': 'Lenz API timed out or was unreachable; reuse idempotency_key if retrying.',
+            'error': ('Lenz API timed out or was unreachable. Retry the same input with the returned idempotency_key.'
+                      if idempotency_key else 'Lenz API timed out or was unreachable.'),
             'retryable': True,
             'verified': False,
         }
@@ -185,7 +201,7 @@ def _poll_until_done(poll_path: str, initial: dict, terminal: set[str], wait_sec
     if 'error' in initial or wait_seconds <= 0:
         return initial
     data = initial.get('data') or {}
-    if data.get('status') in terminal:
+    if data.get('status') in terminal or data.get('status') not in _ACTIVE:
         return initial
     deadline = time.monotonic() + wait_seconds
     current = initial
@@ -196,11 +212,15 @@ def _poll_until_done(poll_path: str, initial: dict, terminal: set[str], wait_sec
         if remaining <= 0:
             break
         _sleep_poll(min(max(delay, 1.5), 8.0, remaining))
-        polled = _request('GET', poll_path, timeout=45.0)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        polled = _request('GET', poll_path, timeout=min(45.0, remaining))
         if 'error' in polled:
             return polled
         current = polled
-        if (current.get('data') or {}).get('status') in terminal:
+        status = (current.get('data') or {}).get('status')
+        if status in terminal or status not in _ACTIVE:
             return current
     return current
 
@@ -213,8 +233,9 @@ def _compact_finding(f: dict) -> dict:
         'is_issue': f.get('is_issue'),
         'verdict': f.get('verdict'),
     }
-    if f.get('confidence') is not None:
-        out['confidence'] = f['confidence']
+    for key in ('confidence', 'triage', 'item_id'):
+        if f.get(key) is not None:
+            out[key] = f[key]
     if f.get('statement'):
         out['statement'] = f['statement']
     if f.get('rationale'):
@@ -228,7 +249,7 @@ def _compact_finding(f: dict) -> dict:
     fact = f.get('fact')
     if isinstance(fact, dict):
         sources = fact.get('sources') or []
-        if sources:
+        if isinstance(sources, list):
             out['sources'] = [
                 {k: s[k] for k in ('title', 'url', 'source_name') if s.get(k)}
                 for s in sources[:5] if isinstance(s, dict)
@@ -254,21 +275,46 @@ def _compact_finding(f: dict) -> dict:
     return out
 
 
-def _format_response(resp: dict, detail: str, *, idempotency_key: str | None = None, job_kind: str | None = None) -> dict:
-    if 'error' in resp:
-        return resp
+def _format_response(resp: dict, detail: str, *, idempotency_key: str | None = None,
+                     job_kind: str | None = None, job_id: str | None = None) -> dict:
+    """Keep the caller's job identity on errors and in both response formats."""
     data = resp.get('data') or {}
-    if detail == 'full':
+    field = 'task_id' if job_kind == 'verification' else f'{job_kind}_id'
+    if job_id and data.get(field, job_id) != job_id:
+        resp = {'error': 'Lenz returned a different job identifier. No verdict accepted.', 'verified': False}
+    if job_kind and 'error' not in resp:
+        terminal = _TERMINAL_VERIFY if job_kind == 'verification' else _TERMINAL_CHECK
+        status = data.get('status')
+        if status not in _ACTIVE and status not in terminal:
+            resp = {'error': 'Unexpected Lenz job status. No verdict accepted.', 'verified': False}
+        elif status == 'completed' and job_kind in ('check', 'review'):
+            verdict = data.get('result') if data.get('result') is not None else data.get('outcome')
+            if verdict not in _RUN_RESULTS:
+                resp = {'error': 'Incomplete Lenz result. No verdict accepted.', 'verified': False}
+    if 'error' in resp:
+        out = dict(resp)
+    elif detail == 'full':
         out = dict(data)
-        if idempotency_key:
-            out['idempotency_key'] = idempotency_key
-        return out
+    else:
+        out = _compact_response(data)
+    if job_kind and _valid_job_id(job_id):
+        out[field] = job_id
+        can_resume = resp.get('retryable') is True if 'error' in resp else data.get('status') in _ACTIVE
+        if can_resume:
+            if 'error' not in resp and data.get('poll_after_seconds') is not None:
+                out['poll_after_seconds'] = data['poll_after_seconds']
+            out['next'] = {'tool': 'lenz_status', 'kind': job_kind, 'id': job_id}
+    if idempotency_key:
+        out['idempotency_key'] = idempotency_key
+    return out
 
+
+def _compact_response(data: dict) -> dict:
     out: dict = {}
     for id_key in ('check_id', 'review_id', 'task_id'):
         if data.get(id_key):
             out[id_key] = data[id_key]
-    for k in ('status', 'outcome', 'verifier', 'language'):
+    for k in ('status', 'outcome', 'verifier', 'language', 'reason', 'hint', 'warnings'):
         if data.get(k) is not None:
             out[k] = data[k]
     credits = data.get('credits')
@@ -284,7 +330,9 @@ def _format_response(resp: dict, detail: str, *, idempotency_key: str | None = N
     if isinstance(unchecked, list) and unchecked:
         out['unchecked_count'] = len(unchecked)
         out['unchecked_sample'] = unchecked[:8]
-    if isinstance(data.get('result'), dict):
+    if isinstance(data.get('result'), str):
+        out['result'] = data['result']
+    elif isinstance(data.get('result'), dict):
         # Legacy /verify/status completed payload
         r = data['result']
         out['result'] = {k: r.get(k) for k in ('claim', 'verdict', 'lenz_score', 'confidence', 'key_finding', 'suggested_rewrite') if r.get(k) is not None}
@@ -293,16 +341,54 @@ def _format_response(resp: dict, detail: str, *, idempotency_key: str | None = N
     if data.get('failure'):
         f = data['failure']
         out['failure'] = {k: f[k] for k in ('code', 'detail', 'retryable', 'hint') if isinstance(f, dict) and f.get(k) is not None}
-    status = data.get('status')
-    if status not in ('completed', 'failed', 'cancelled') and job_kind:
-        jid = data.get('check_id') or data.get('review_id') or data.get('task_id')
-        if data.get('poll_after_seconds') is not None:
-            out['poll_after_seconds'] = data['poll_after_seconds']
-        if jid:
-            out['next'] = {'tool': 'lenz_status', 'kind': job_kind, 'id': jid}
-    if idempotency_key:
-        out['idempotency_key'] = idempotency_key
     return out
+
+
+def _submission_result(res: dict, kind: str, key: str, wait: int, detail: str) -> dict:
+    if 'error' in res:
+        return {**res, 'idempotency_key': key}
+    field = f'{kind}_id'
+    job = res['data'].get(field)
+    if not _valid_job_id(job):
+        return {'error': f'Lenz {kind} submission did not return a valid {field}.',
+                'verified': False, 'idempotency_key': key}
+    if wait > 0 and (kind == 'review' or res.get('http_status') == 202):
+        terminal = _TERMINAL_REVIEW if kind == 'review' else _TERMINAL_CHECK
+        res = _poll_until_done(f'/{kind}s/{job}', res, terminal, wait)
+    return _format_response(res, detail, idempotency_key=key, job_kind=kind, job_id=job)
+
+
+def _extraction_result(data: dict, key: str, locate: bool, detail: str) -> dict:
+    """Distinguish an explicit empty result from an incomplete response."""
+    invalid = {'error': 'Incomplete Lenz extraction response. No statements accepted.',
+               'verified': False, 'idempotency_key': key}
+    status = data.get('status', 'ready')
+    if status not in ('ready', 'no_checkable_claim', 'no_match'):
+        return invalid
+    # Older responses used claims[].claim instead of statements[].statement.
+    field = 'statement' if 'statements' in data else 'claim'
+    rows = data.get(field + 's', [])
+    if not isinstance(rows, list) or (status == 'ready') != bool(rows):
+        return invalid
+    statements = []
+    for row in rows:
+        text = row.get(field) if isinstance(row, dict) else row
+        if not isinstance(text, str) or not text.strip():
+            return invalid
+        positions = row.get('positions') if isinstance(row, dict) else None
+        if locate and positions:
+            statements.append({'statement': text, 'positions': positions})
+        else:
+            statements.append(text)
+    if detail == 'full':
+        return {**data, 'idempotency_key': key}
+    return {
+        'status': status,
+        'language': data.get('language'),
+        'count': len(statements),
+        'statements': statements,
+        'idempotency_key': key,
+    }
 
 
 def _build_check_items(args: dict, max_items: int, mode_name: str, verifier: str) -> list[dict]:
@@ -328,6 +414,8 @@ def _build_check_items(args: dict, max_items: int, mode_name: str, verifier: str
             if raw.get('statement'):
                 item['statement'] = _text(raw['statement'], 'statement', 2000)
             if raw.get('review_index') is not None:
+                if not args.get('review_id'):
+                    raise ValueError('review_index requires review_id.')
                 idx = raw['review_index']
                 if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
                     raise ValueError('review_index must be a non-negative integer.')
@@ -391,7 +479,7 @@ def _run(ctx, action: str, args: dict) -> dict:
         body: dict = {
             'verifier': verifier,
             'items': items,
-            'suggest_rewrite': bool(args.get('suggest_rewrite', True)),
+            'suggest_rewrite': _boolean(args, 'suggest_rewrite', True),
             'visibility': 'private',
             'webhook_url': '',
         }
@@ -411,11 +499,7 @@ def _run(ctx, action: str, args: dict) -> dict:
             body['review_id'] = _text(args['review_id'], 'review_id', 64)
 
         res = _request('POST', '/check', body, idempotency_key=rid, timeout=max(35.0, min(float(wait_s) + 15.0, 110.0)))
-        if 'error' not in res and res.get('http_status') == 202 and wait_s > 0:
-            cid = (res.get('data') or {}).get('check_id')
-            if cid:
-                res = _poll_until_done('/checks/' + cid, res, _TERMINAL_CHECK, wait_s)
-        return _format_response(res, detail, idempotency_key=rid, job_kind='check')
+        return _submission_result(res, 'check', rid, wait_s, detail)
 
     if action == 'review':
         text = _text(args.get('text'), 'text', 150000)
@@ -430,62 +514,36 @@ def _run(ctx, action: str, args: dict) -> dict:
         body = {
             'text': text,
             'max_checks': max_checks,
-            'suggest_edits': bool(args.get('suggest_edits', False)),
+            'suggest_edits': _boolean(args, 'suggest_edits'),
             'visibility': 'private',
             'webhook_url': '',
         }
         if args.get('language'):
             body['language'] = _text(args['language'], 'language', 16)
         res = _request('POST', '/review', body, idempotency_key=rid, timeout=60.0)
-        if 'error' in res:
-            return res
-        review_id = (res.get('data') or {}).get('review_id')
-        if not review_id:
-            return {'error': 'Lenz review submission did not return a review_id.', 'verified': False, 'idempotency_key': rid}
-        if wait_s > 0:
-            res = _poll_until_done('/reviews/' + review_id, res, _TERMINAL_REVIEW, wait_s)
-        return _format_response(res, detail, idempotency_key=rid, job_kind='review')
+        return _submission_result(res, 'review', rid, wait_s, detail)
 
     if action == 'extract':
         text = _text(args.get('text'), 'text', 50000)
         focus = args.get('focus', '') or ''
         if not isinstance(focus, str) or len(focus) > 300:
             raise ValueError('focus must be at most 300 characters.')
-        locate = bool(args.get('locate', False))
+        locate = _boolean(args, 'locate')
         rid = _idempotency_key(args)
         body = {'text': text, 'focus': focus, 'locate': locate}
         if args.get('language'):
             body['language'] = _text(args['language'], 'language', 16)
         res = _request('POST', '/extract', body, idempotency_key=rid, timeout=60.0)
         if 'error' in res:
-            return res
-        data = res.get('data') or {}
-        if detail == 'full':
-            return {**data, 'idempotency_key': rid}
-        raw_stmts = data.get('statements')
-        if isinstance(raw_stmts, list):
-            stmts = [
-                ({'statement': s.get('statement'), 'positions': s.get('positions')} if locate and s.get('positions') else s.get('statement'))
-                if isinstance(s, dict) else s
-                for s in raw_stmts
-            ]
-        else:
-            raw_claims = data.get('claims') or []
-            stmts = [c.get('claim') if isinstance(c, dict) else c for c in raw_claims]
-        return {
-            'status': data.get('status', 'ready'),
-            'language': data.get('language'),
-            'count': len(stmts),
-            'statements': stmts,
-            'idempotency_key': rid,
-        }
+            return {**res, 'idempotency_key': rid}
+        return _extraction_result(res.get('data') or {}, rid, locate, detail)
 
     if action == 'status':
         kind = str(args.get('kind', '')).strip().lower()
         job = _text(args.get('id'), 'id', 120)
-        if not re.fullmatch(r'[A-Za-z0-9_-]+', job):
+        if not _valid_job_id(job):
             raise ValueError('Invalid job id.')
-        cancel = bool(args.get('cancel', False))
+        cancel = _boolean(args, 'cancel')
         if kind == 'check':
             path = f'/checks/{job}/cancel' if cancel else f'/checks/{job}'
             term = _TERMINAL_CHECK
@@ -499,12 +557,12 @@ def _run(ctx, action: str, args: dict) -> dict:
             raise ValueError("kind must be 'check', 'review', or 'verification'.")
         if cancel:
             res = _request('POST', path, {}, timeout=30.0)
-            return _format_response(res, detail, job_kind=kind)
+            return _format_response(res, detail, job_kind=kind, job_id=job)
         wait_s = _wait_budget(args, default=60, ceiling=240)
         res = _request('GET', path, timeout=45.0)
         if wait_s > 0:
             res = _poll_until_done(path, res, term, wait_s)
-        return _format_response(res, detail, job_kind=kind)
+        return _format_response(res, detail, job_kind=kind, job_id=job)
 
     raise ValueError(f'Unknown Lenz action {action!r}.')
 
@@ -521,7 +579,7 @@ def register(ctx):
 
     defs = {
         'check': (
-            'Verify 1-20 statements with Lenz (fact, citation, math, or logic; 1 check/item; uncertain facts escalate to deep multi-source research at no extra charge). Auto-waits for completion.',
+            'Verify claims or citations with Lenz. Prefer review for math and logic. Waits for completion by default.',
             {
                 'statements': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Statements to check (use for fact, math, or logic).'},
                 'items': {'type': 'array', 'items': {'type': 'object'}, 'description': 'Structured items (e.g. {statement, url/doi/cite, quotes, context} for citation checks).'},
@@ -538,10 +596,10 @@ def register(ctx):
             [],
         ),
         'review': (
-            'Review a whole draft or public URL across all verifiers (fact, citation, math, visual, logic; doubtful facts escalate free; clean math/logic cost 0). Pass a smaller max_checks when a light pass suffices.',
+            'Review a draft or public URL with Lenz for factual, citation, math, visual, logic and reference issues.',
             {
                 'text': {'type': 'string', 'description': 'Draft text (<=150k chars) or a single public http(s) URL (page, PDF, Google Doc, YouTube, image/audio).'},
-                'max_checks': {'type': 'integer', 'minimum': 1, 'maximum': 100, 'description': 'Cap total checks for this review (defaults to profile mode ceiling; pass lower to conserve checks).'},
+                'max_checks': {'type': 'integer', 'minimum': 1, 'maximum': 50, 'description': 'Limit the scope of the review. Defaults to the profile mode limit.'},
                 'suggest_edits': {'type': 'boolean', 'description': 'Compute minimal span edits on the draft (default false; issue rewrites still return).'},
                 'language': {'type': 'string', 'description': "ISO language code or 'auto'."},
                 'wait_seconds': {'type': 'integer', 'minimum': 0, 'maximum': 240, 'description': 'Seconds to wait in-call for completion (default 120).'},
@@ -567,14 +625,14 @@ def register(ctx):
             {
                 'kind': {'type': 'string', 'enum': ['check', 'review', 'verification']},
                 'id': {'type': 'string'},
-                'cancel': {'type': 'boolean', 'description': 'Set true to cancel an in-flight run (unserved checks are not charged).'},
+                'cancel': {'type': 'boolean', 'description': 'Set true to cancel an in-flight run.'},
                 'wait_seconds': {'type': 'integer', 'minimum': 0, 'maximum': 240, 'description': 'Seconds to wait for terminal status (default 60).'},
                 'detail': detail_prop,
             },
             ['kind', 'id'],
         ),
         'usage': (
-            'Read live Lenz check balance, reset date, unit weights, and this profile’s verification posture (0 checks, no content sent).',
+            'Read the connected Lenz account details and the active profile’s verification settings. Sends no document content.',
             {},
             [],
         ),
